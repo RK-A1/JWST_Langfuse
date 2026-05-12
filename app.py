@@ -21,6 +21,14 @@ from db import get_conn
 
 IMAGES_DIR = Path(__file__).parent / "include" / "images"
 
+# Langfuse project — used to build deep-links into trace UI.
+LANGFUSE_HOST = "https://us.cloud.langfuse.com"
+LANGFUSE_PROJECT_ID = "cmp255bkh09scad08rc0kxx5m"
+
+
+def langfuse_trace_url(trace_id: str) -> str:
+    return f"{LANGFUSE_HOST}/project/{LANGFUSE_PROJECT_ID}/traces/{trace_id}"
+
 TRAINED_CLASSES = [
     "galaxy", "galaxy cluster", "nebula",
     "star", "solar system", "exoplanet",
@@ -185,7 +193,8 @@ def load_vlm_joined():
     return con.execute("""
         SELECT v.photo_id, p.title, p.image_path,
                p.canonical_label, v.predicted_label, v.confidence,
-               v.reasoning, v.model
+               v.reasoning, v.model, v.langfuse_trace_id,
+               v.latency_ms, v.input_tokens, v.output_tokens
         FROM vlm_predictions v
         JOIN photos p USING (photo_id)
         WHERE p.canonical_label IS NOT NULL
@@ -592,16 +601,23 @@ MIN_CLASS_N = 5  # below this, per-class accuracy is too noisy to plot
 
 
 def page_vlm():
-    st.title("VLM Predictions")
-    st.caption(
-        "Local Gemma vision model (via Ollama) classifying JWST images. "
-        "Every call is traced in [Langfuse](https://langfuse.com)."
+    st.title("Langfuse Traces")
+    st.markdown(
+        "Every VLM classification call in this pipeline is instrumented with the "
+        f"Langfuse [`@observe`]({LANGFUSE_HOST}) decorator. Prompt, image, "
+        "tool-call response, latency, and token counts land in the trace tree "
+        "automatically. Numeric evaluation scores (`correctness`, "
+        "`confidence_calibration_error`) are pushed back via "
+        "[`include/vlm_score.py`](include/vlm_score.py), closing the eval loop.",
+        help="Langfuse → ClickHouse: every span ingested here is stored "
+             "columnar in ClickHouse, which is what makes the per-call "
+             "p50/p95 panels below feasible at scale.",
     )
     st.divider()
 
     df = load_vlm_joined()
     if df.empty:
-        st.info("No VLM predictions yet. Run `python include/vlm_classify.py --n 50 --only-labeled`.")
+        st.info("No traces yet. Run `python include/vlm_classify.py --n 50 --only-labeled`.")
         return
 
     df["correct"] = df["predicted_label"] == df["canonical_label"]
@@ -610,30 +626,71 @@ def page_vlm():
     avg_conf = df["confidence"].mean()
     model = df["model"].iloc[-1]
     resnet_acc = load_resnet_accuracy()
+    with_trace = df["langfuse_trace_id"].notna().sum()
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Predictions", f"{total:,}")
-    c2.metric(
-        "VLM accuracy", f"{accuracy:.1%}",
+    c1.metric("Traces captured", f"{total:,}")
+    c2.metric("Deep-linkable", f"{with_trace:,}",
+              help="Traces with a langfuse_trace_id stored in DuckDB.")
+    c3.metric(
+        "VLM correctness", f"{accuracy:.1%}",
         delta=f"{(accuracy - resnet_acc):+.1%} vs ResNet" if resnet_acc else None,
         delta_color="normal",
     )
-    c3.metric("Avg confidence", f"{avg_conf:.2f}")
-    c4.metric("Model", model)
+    c4.metric("Avg stated confidence", f"{avg_conf:.2f}")
 
     if resnet_acc is not None:
         st.caption(
-            f"Baseline: fine-tuned ResNet50 hits **{resnet_acc:.1%}** on the same labels. "
-            f"Gemma is confident ({avg_conf:.0%}) but miscalibrated — a textbook case for "
-            "tracing in Langfuse."
+            f"Fine-tuned ResNet50 hits **{resnet_acc:.1%}** on the same labels. "
+            f"Local Gemma reports **{avg_conf:.0%}** confidence but is "
+            f"**{accuracy:.0%}** correct — a textbook miscalibration story "
+            "to debug from Langfuse traces."
         )
+
+    st.divider()
+
+    # ── Trace economics: the table-stakes Langfuse panel ─────────────────────
+    st.subheader("Trace economics")
+    st.caption(
+        "Per-call latency and token-count distributions, computed over "
+        "the same rows visible in the Langfuse UI. In production this "
+        "panel would query Langfuse's ClickHouse-backed `/metrics` API."
+    )
+    lat = df["latency_ms"].dropna()
+    in_tok = df["input_tokens"].dropna()
+    out_tok = df["output_tokens"].dropna()
+    if lat.empty:
+        st.info(
+            "Latency/token columns are empty for the current rows. "
+            "Re-run `python include/vlm_classify.py --n 5 --only-labeled` "
+            "to capture them on a fresh batch — they're recorded for every "
+            "new trace going forward."
+        )
+    else:
+        tcols = st.columns(5)
+        tcols[0].metric("Latency p50", f"{lat.quantile(0.5):.0f} ms")
+        tcols[1].metric("Latency p95", f"{lat.quantile(0.95):.0f} ms")
+        tcols[2].metric("Total latency", f"{lat.sum() / 1000:.1f} s")
+        tcols[3].metric("Input tokens", f"{int(in_tok.sum()):,}")
+        tcols[4].metric("Output tokens", f"{int(out_tok.sum()):,}")
+
+        lat_fig = go.Figure(go.Histogram(
+            x=lat, nbinsx=30, marker_color="#4C72B0", marker_line_width=0,
+        ))
+        lat_fig.update_layout(
+            **_CHART_LAYOUT, height=220,
+            margin=dict(l=0, r=0, t=10, b=0),
+            xaxis_title="Per-call latency (ms)", yaxis_title="Traces",
+            bargap=0.02,
+        )
+        st.plotly_chart(lat_fig, use_container_width=True)
 
     st.divider()
 
     # ── Confidence calibration: the headline story ────────────────────────────
     st.subheader("Confidence calibration")
     st.caption(
-        "If the model were well-calibrated, the orange (incorrect) bars would cluster "
+        "If the model were well-calibrated, the red (incorrect) bars would cluster "
         "at low confidence. Instead, Gemma is highly confident on most of its mistakes."
     )
     bins = [0, 0.5, 0.7, 0.8, 0.9, 0.95, 1.001]
@@ -724,8 +781,12 @@ def page_vlm():
             st.plotly_chart(heatmap, use_container_width=True)
 
     st.divider()
-    st.subheader("High-confidence disagreements")
-    st.caption("Cases where Gemma was confident but disagreed with the canonical label.")
+    st.subheader("High-confidence failures → open the trace")
+    st.caption(
+        "Cases where Gemma was confident but wrong. Each card deep-links into "
+        "the underlying Langfuse trace, where the full prompt, image, "
+        "tool-call response, evaluation scores, and latency breakdown live."
+    )
     disagreements = (
         df[~df["correct"]].sort_values("confidence", ascending=False).head(12)
     )
@@ -747,7 +808,17 @@ def page_vlm():
                         unsafe_allow_html=True,
                     )
                     if row["reasoning"]:
-                        st.caption(row["reasoning"])
+                        st.caption(f"Gemma's reasoning: _{row['reasoning']}_")
+                    if row["langfuse_trace_id"]:
+                        url = langfuse_trace_url(row["langfuse_trace_id"])
+                        st.markdown(
+                            f'<a href="{url}" target="_blank" '
+                            'style="display:inline-block;background:#0f172a;'
+                            'color:#fff;padding:4px 10px;border-radius:6px;'
+                            'font-size:.78rem;text-decoration:none;'
+                            'font-weight:600;">Open in Langfuse →</a>',
+                            unsafe_allow_html=True,
+                        )
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -767,7 +838,7 @@ with st.sidebar:
     st.markdown("<hr style='border-color:#1e3a5f;margin:0 0 1rem 0'>", unsafe_allow_html=True)
     page = st.radio(
         "Navigation",
-        ["Overview", "Photo Browser", "Similarity Search", "Model Performance", "VLM Predictions"],
+        ["Overview", "Photo Browser", "Similarity Search", "Model Performance", "Langfuse Traces"],
         label_visibility="collapsed",
     )
 
@@ -779,5 +850,5 @@ elif page == "Similarity Search":
     page_similarity()
 elif page == "Model Performance":
     page_performance()
-elif page == "VLM Predictions":
+elif page == "Langfuse Traces":
     page_vlm()

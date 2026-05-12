@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import logging
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -84,6 +85,7 @@ def local_image_path(db_path: str) -> Path:
 
 @observe(as_type="generation", name="vlm-classify")
 async def classify_image(photo_id: str, image_bytes: bytes) -> dict:
+    t0 = time.perf_counter()
     response = await client.chat(
         model=MODEL,
         messages=[
@@ -96,6 +98,7 @@ async def classify_image(photo_id: str, image_bytes: bytes) -> dict:
         ],
         tools=[CLASSIFY_TOOL],
     )
+    latency_ms = int((time.perf_counter() - t0) * 1000)
 
     tool_calls = response.message.tool_calls or []
     if not tool_calls:
@@ -107,17 +110,22 @@ async def classify_image(photo_id: str, image_bytes: bytes) -> dict:
         "reasoning": raw.get("reasoning", ""),
     }
 
+    input_tokens = response.prompt_eval_count or 0
+    output_tokens = response.eval_count or 0
     langfuse.update_current_generation(
         input={"photo_id": photo_id, "prompt": "Classify this JWST image."},
         output=result,
         model=MODEL,
-        usage_details={
-            "input": response.prompt_eval_count or 0,
-            "output": response.eval_count or 0,
-        },
-        metadata={"photo_id": photo_id},
+        usage_details={"input": input_tokens, "output": output_tokens},
+        metadata={"photo_id": photo_id, "latency_ms": latency_ms},
     )
-    return result
+    return {
+        **result,
+        "latency_ms": latency_ms,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "langfuse_trace_id": langfuse.get_current_trace_id(),
+    }
 
 
 async def process_photo(
@@ -165,16 +173,25 @@ def write_results(results: list[dict]) -> int:
             con.execute(
                 """
                 INSERT INTO vlm_predictions
-                    (photo_id, predicted_label, confidence, reasoning, model)
-                VALUES (?, ?, ?, ?, ?)
+                    (photo_id, predicted_label, confidence, reasoning, model,
+                     langfuse_trace_id, latency_ms, input_tokens, output_tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (photo_id) DO UPDATE SET
-                    predicted_label = excluded.predicted_label,
-                    confidence      = excluded.confidence,
-                    reasoning       = excluded.reasoning,
-                    model           = excluded.model,
-                    ts              = now()
+                    predicted_label   = excluded.predicted_label,
+                    confidence        = excluded.confidence,
+                    reasoning         = excluded.reasoning,
+                    model             = excluded.model,
+                    langfuse_trace_id = excluded.langfuse_trace_id,
+                    latency_ms        = excluded.latency_ms,
+                    input_tokens      = excluded.input_tokens,
+                    output_tokens     = excluded.output_tokens,
+                    ts                = now()
                 """,
-                [r["photo_id"], r["label"], r["confidence"], r["reasoning"], r["model"]],
+                [
+                    r["photo_id"], r["label"], r["confidence"], r["reasoning"], r["model"],
+                    r["langfuse_trace_id"], r["latency_ms"],
+                    r["input_tokens"], r["output_tokens"],
+                ],
             )
             inserted += 1
         except Exception as exc:

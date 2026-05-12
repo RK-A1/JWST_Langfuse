@@ -55,14 +55,29 @@ def init_schema() -> None:
 
     con.execute("""
         CREATE TABLE IF NOT EXISTS vlm_predictions (
-            photo_id        TEXT PRIMARY KEY,
-            predicted_label TEXT,
-            confidence      DOUBLE,
-            reasoning       TEXT,
-            model           TEXT,             -- e.g. 'claude-sonnet-4-6'
-            ts              TIMESTAMP DEFAULT current_timestamp
+            photo_id          TEXT PRIMARY KEY,
+            predicted_label   TEXT,
+            confidence        DOUBLE,
+            reasoning         TEXT,
+            model             TEXT,
+            langfuse_trace_id TEXT,            -- deep-link to Langfuse trace
+            latency_ms        INTEGER,
+            input_tokens      INTEGER,
+            output_tokens     INTEGER,
+            ts                TIMESTAMP DEFAULT current_timestamp
         )
     """)
+    # Idempotent ALTERs for upgrade-in-place if the table existed already
+    for col, ddl in (
+        ("langfuse_trace_id", "ALTER TABLE vlm_predictions ADD COLUMN langfuse_trace_id TEXT"),
+        ("latency_ms",        "ALTER TABLE vlm_predictions ADD COLUMN latency_ms INTEGER"),
+        ("input_tokens",      "ALTER TABLE vlm_predictions ADD COLUMN input_tokens INTEGER"),
+        ("output_tokens",     "ALTER TABLE vlm_predictions ADD COLUMN output_tokens INTEGER"),
+    ):
+        try:
+            con.execute(ddl)
+        except duckdb.CatalogException:
+            pass  # column already exists
 
     con.close()
 
