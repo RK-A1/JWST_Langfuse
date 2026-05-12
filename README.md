@@ -90,6 +90,17 @@ python include/vlm_classify.py --n 100 --only-labeled
 python include/vlm_score.py
 ```
 
+### The Langfuse Traces page
+
+![Trace economics: headline metrics + per-call latency distribution](assets/Langfuse1.png)
+*Headline panel. Trace count, deep-linkable share, VLM correctness (with delta vs the ResNet baseline), and stated confidence — followed by latency p50/p95, total tokens, and a per-call latency histogram computed over the same rows visible in the Langfuse UI. In production this query would hit Langfuse's ClickHouse-backed `/metrics` API.*
+
+![Confidence calibration histogram + per-class accuracy + confusion matrix](assets/Langfuse2.png)
+*Calibration story. Stacked by correct/incorrect across confidence bins — a well-calibrated model puts the red bars on the left. Gemma instead reports 90–100% confidence on most of its mistakes. Below: per-class accuracy and a row-normalised confusion matrix.*
+
+![High-confidence failures with Open-in-Langfuse deep links](assets/Langfuse3.png)
+*The eval loop made tangible. Every miscalibrated failure renders as a card with the image, canonical vs predicted label, stated confidence, and an "Open in Langfuse →" button that jumps straight to the full trace — prompt, image, tool-call response, scores.*
+
 ### Swapping models
 
 Change the `MODEL` constant in [`include/vlm_classify.py`](include/vlm_classify.py) to any
