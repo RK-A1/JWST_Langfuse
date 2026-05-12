@@ -178,6 +178,32 @@ def load_confusion_data():
     return df
 
 
+@st.cache_data(ttl=60)
+def load_vlm_joined():
+    """All VLM predictions joined with their canonical labels (one row per photo)."""
+    con = db()
+    return con.execute("""
+        SELECT v.photo_id, p.title, p.image_path,
+               p.canonical_label, v.predicted_label, v.confidence,
+               v.reasoning, v.model
+        FROM vlm_predictions v
+        JOIN photos p USING (photo_id)
+        WHERE p.canonical_label IS NOT NULL
+    """).df()
+
+
+@st.cache_data(ttl=300)
+def load_resnet_accuracy():
+    """Best ResNet50 fine-tune accuracy for headline comparison."""
+    con = db()
+    row = con.execute("""
+        SELECT accuracy FROM training_runs
+        WHERE model_type = 'resnet_finetune'
+        ORDER BY accuracy DESC LIMIT 1
+    """).fetchone()
+    return row[0] if row else None
+
+
 @st.cache_data(ttl=300)
 def load_distinct_labels():
     con = db()
@@ -562,6 +588,168 @@ def page_performance():
         st.dataframe(runs_df, hide_index=True, use_container_width=True)
 
 
+MIN_CLASS_N = 5  # below this, per-class accuracy is too noisy to plot
+
+
+def page_vlm():
+    st.title("VLM Predictions")
+    st.caption(
+        "Local Gemma vision model (via Ollama) classifying JWST images. "
+        "Every call is traced in [Langfuse](https://langfuse.com)."
+    )
+    st.divider()
+
+    df = load_vlm_joined()
+    if df.empty:
+        st.info("No VLM predictions yet. Run `python include/vlm_classify.py --n 50 --only-labeled`.")
+        return
+
+    df["correct"] = df["predicted_label"] == df["canonical_label"]
+    total = len(df)
+    accuracy = df["correct"].mean()
+    avg_conf = df["confidence"].mean()
+    model = df["model"].iloc[-1]
+    resnet_acc = load_resnet_accuracy()
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Predictions", f"{total:,}")
+    c2.metric(
+        "VLM accuracy", f"{accuracy:.1%}",
+        delta=f"{(accuracy - resnet_acc):+.1%} vs ResNet" if resnet_acc else None,
+        delta_color="normal",
+    )
+    c3.metric("Avg confidence", f"{avg_conf:.2f}")
+    c4.metric("Model", model)
+
+    if resnet_acc is not None:
+        st.caption(
+            f"Baseline: fine-tuned ResNet50 hits **{resnet_acc:.1%}** on the same labels. "
+            f"Gemma is confident ({avg_conf:.0%}) but miscalibrated — a textbook case for "
+            "tracing in Langfuse."
+        )
+
+    st.divider()
+
+    # ── Confidence calibration: the headline story ────────────────────────────
+    st.subheader("Confidence calibration")
+    st.caption(
+        "If the model were well-calibrated, the orange (incorrect) bars would cluster "
+        "at low confidence. Instead, Gemma is highly confident on most of its mistakes."
+    )
+    bins = [0, 0.5, 0.7, 0.8, 0.9, 0.95, 1.001]
+    labels = ["<50%", "50-70%", "70-80%", "80-90%", "90-95%", "95-100%"]
+    df["conf_bin"] = pd.cut(df["confidence"], bins=bins, labels=labels, include_lowest=True)
+    calib = (
+        df.groupby(["conf_bin", "correct"], observed=True).size()
+        .unstack(fill_value=0).reindex(labels, fill_value=0)
+    )
+    calib.columns = ["incorrect" if not c else "correct" for c in calib.columns]
+    for col in ("correct", "incorrect"):
+        if col not in calib.columns:
+            calib[col] = 0
+
+    fig = go.Figure([
+        go.Bar(name="Correct", x=calib.index, y=calib["correct"], marker_color="#55A868"),
+        go.Bar(name="Incorrect", x=calib.index, y=calib["incorrect"], marker_color="#C44E52"),
+    ])
+    fig.update_layout(
+        **_CHART_LAYOUT, barmode="stack", height=300,
+        margin=dict(l=0, r=0, t=10, b=0),
+        xaxis_title="Stated confidence", yaxis_title="Predictions",
+        legend=dict(orientation="h", y=1.1, x=0),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.divider()
+
+    # ── Per-class accuracy (filtered) and confusion matrix ────────────────────
+    by_class = (
+        df.groupby("canonical_label")
+        .agg(n=("photo_id", "size"), correct=("correct", "sum"))
+        .reset_index()
+    )
+    by_class["accuracy"] = by_class["correct"] / by_class["n"]
+    plotted = by_class[by_class["n"] >= MIN_CLASS_N].sort_values("accuracy")
+
+    col_left, col_right = st.columns([1, 1.4])
+
+    with col_left:
+        st.subheader("Per-class accuracy")
+        st.caption(f"Classes with at least {MIN_CLASS_N} labelled examples.")
+        if plotted.empty:
+            st.info(f"No class has ≥{MIN_CLASS_N} labelled examples yet.")
+        else:
+            fig = go.Figure(go.Bar(
+                x=plotted["accuracy"], y=plotted["canonical_label"], orientation="h",
+                text=[f"{a:.0%}  (n={n})" for a, n in zip(plotted["accuracy"], plotted["n"])],
+                textposition="outside",
+                marker_color=[LABEL_COLORS.get(c, "#aaaaaa") for c in plotted["canonical_label"]],
+                marker_line_width=0,
+            ))
+            fig.update_layout(
+                **_CHART_LAYOUT,
+                xaxis=dict(range=[0, 1.2], tickformat=".0%", showgrid=False),
+                yaxis=dict(showgrid=False),
+                height=max(220, 38 * len(plotted) + 80),
+                margin=dict(l=0, r=80, t=10, b=0),
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+    with col_right:
+        st.subheader("Confusion matrix")
+        st.caption("Row-normalised: what does Gemma predict for each canonical class?")
+        keep = plotted["canonical_label"].tolist()
+        pivot = (
+            df[df["canonical_label"].isin(keep)]
+            .pivot_table(index="canonical_label", columns="predicted_label",
+                         values="photo_id", aggfunc="count", fill_value=0)
+            .reindex(index=keep, fill_value=0)
+        )
+        if not pivot.empty:
+            row_sums = pivot.sum(axis=1).replace(0, 1)
+            pct = pivot.div(row_sums, axis=0)
+            heatmap = go.Figure(go.Heatmap(
+                z=pct.values, x=list(pct.columns), y=list(pct.index),
+                text=[[f"{v:.0%}" if v > 0 else "" for v in row] for row in pct.values],
+                texttemplate="%{text}", colorscale="Blues",
+                zmin=0, zmax=1, showscale=False,
+            ))
+            heatmap.update_layout(
+                **_CHART_LAYOUT,
+                xaxis_title="VLM predicted", yaxis_title="Canonical",
+                height=max(260, 50 * len(pivot) + 80),
+                margin=dict(l=0, r=0, t=10, b=0),
+                yaxis=dict(autorange="reversed"),
+            )
+            st.plotly_chart(heatmap, use_container_width=True)
+
+    st.divider()
+    st.subheader("High-confidence disagreements")
+    st.caption("Cases where Gemma was confident but disagreed with the canonical label.")
+    disagreements = (
+        df[~df["correct"]].sort_values("confidence", ascending=False).head(12)
+    )
+    if disagreements.empty:
+        st.info("No disagreements — VLM matches canonical labels on every prediction.")
+    else:
+        cols = st.columns(3, gap="medium")
+        for i, (_, row) in enumerate(disagreements.iterrows()):
+            path = local_image_path(row["image_path"]) if row["image_path"] else None
+            with cols[i % 3]:
+                with st.container(border=True):
+                    if path and Path(path).exists():
+                        st.image(path, use_container_width=True)
+                    st.markdown(f"**{(row['title'] or row['photo_id'])[:55]}**")
+                    st.markdown(
+                        f"Canonical: {label_badge(row['canonical_label'])}  \n"
+                        f"VLM: {label_badge(row['predicted_label'])} "
+                        f"<small>({row['confidence']:.2f})</small>",
+                        unsafe_allow_html=True,
+                    )
+                    if row["reasoning"]:
+                        st.caption(row["reasoning"])
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 st.set_page_config(page_title="JWST Explorer", page_icon="🔭", layout="wide")
@@ -579,7 +767,7 @@ with st.sidebar:
     st.markdown("<hr style='border-color:#1e3a5f;margin:0 0 1rem 0'>", unsafe_allow_html=True)
     page = st.radio(
         "Navigation",
-        ["Overview", "Photo Browser", "Similarity Search", "Model Performance"],
+        ["Overview", "Photo Browser", "Similarity Search", "Model Performance", "VLM Predictions"],
         label_visibility="collapsed",
     )
 
@@ -591,3 +779,5 @@ elif page == "Similarity Search":
     page_similarity()
 elif page == "Model Performance":
     page_performance()
+elif page == "VLM Predictions":
+    page_vlm()

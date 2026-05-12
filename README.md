@@ -29,8 +29,24 @@ Best model: **ResNet50 fine-tuned** — 82.4% accuracy, 82.2% weighted F1.
 3. **Label** — maps Flickr tags to canonical subject classes (nebula, galaxy, star, etc.)
 4. **Train** — fits an XGBoost classifier on the embeddings; also fine-tunes ResNet50 end-to-end
 5. **Predict** — runs inference on new photos, storing predictions back to DuckDB
+6. **Compare with a VLM** — classifies the same images with a local Gemma vision model (via Ollama), traces every call in [Langfuse](https://langfuse.com), and surfaces the head-to-head in the explorer app
 
 Predictions with confidence below 0.6 are stored as `unclassified` rather than forced into a wrong class.
+
+---
+
+## VLM baseline + Langfuse observability
+
+To sanity-check the trained ResNet against an off-the-shelf foundation model, every photo can also be classified by a vision-language model. Each call is wrapped in a Langfuse `@observe` decorator so prompt, image, response, latency, and token counts land in the trace tree automatically — useful for debugging confidence calibration, comparing models, and replaying failures.
+
+```bash
+# Classify N labelled photos with local Gemma via Ollama
+python include/vlm_classify.py --n 100 --only-labeled
+```
+
+Headline result on the first 100 photos: **fine-tuned ResNet50 hits 82.4%; local Gemma 5B hits 28.6% — yet reports 92% average confidence.** The miscalibration jumps out instantly in the explorer's VLM Predictions page (stacked confidence histogram split by correct/incorrect).
+
+Swap models trivially by changing the `MODEL` constant in `include/vlm_classify.py` — point it at any Ollama-served vision model (Gemma 3, LLaVA, MiniCPM-V), or replace the `ollama.AsyncClient` with `anthropic.AsyncAnthropic` to compare against Claude.
 
 ---
 
@@ -40,6 +56,7 @@ Predictions with confidence below 0.6 are stored as `unclassified` rather than f
 - **Storage:** DuckDB
 - **ML:** PyTorch (MPS / Apple Silicon), XGBoost, scikit-learn
 - **Features:** ResNet50 `IMAGENET1K_V2` — 2048-dim embeddings
+- **VLM baseline:** Gemma via [Ollama](https://ollama.com) with [Langfuse](https://langfuse.com) tracing
 - **Source:** Flickr API, `nasawebbtelescope` account
 
 ---
@@ -88,6 +105,7 @@ Opens at `http://localhost:8501`. Connects to `include/jwst.duckdb` in read-only
 | **Photo Browser** | Filterable, paginated image grid with a detail panel |
 | **Similarity Search** | Finds the 8 most visually similar photos using cosine similarity over ResNet50 embeddings |
 | **Model Performance** | Per-class accuracy bar chart and confusion matrix heatmap |
+| **VLM Predictions** | Confidence calibration, per-class accuracy, row-normalised confusion matrix, and high-confidence disagreements for the Gemma baseline |
 
 ![JWST Explorer demo](assets/demo.gif)
 
@@ -104,6 +122,7 @@ dags/
 include/
   db.py                        # DuckDB connection + schema
   tag_consolidation.py         # Flickr tags → canonical labels
+  vlm_classify.py              # Gemma-via-Ollama VLM baseline w/ Langfuse tracing
   images/                      # downloaded images (gitignored)
   models/                      # model checkpoints (gitignored)
   jwst.duckdb                  # database (gitignored)

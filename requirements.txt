@@ -22,4 +22,8 @@ pandas>=2.0
 streamlit>=1.35
 plotly>=5.0
 
+# VLM classification + observability
+ollama>=0.4
+langfuse>=2.50
+
 astro-run-dag # This package is needed for the astro run command. It will be removed before a deploy

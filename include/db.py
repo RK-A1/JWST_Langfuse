@@ -53,6 +53,17 @@ def init_schema() -> None:
         )
     """)
 
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS vlm_predictions (
+            photo_id        TEXT PRIMARY KEY,
+            predicted_label TEXT,
+            confidence      DOUBLE,
+            reasoning       TEXT,
+            model           TEXT,             -- e.g. 'claude-sonnet-4-6'
+            ts              TIMESTAMP DEFAULT current_timestamp
+        )
+    """)
+
     con.close()
 
 
